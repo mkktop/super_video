@@ -139,9 +139,14 @@ def test_decoder_clean_eof(tmp_path):
     dec.close()
 
 
-def test_encoder_roundtrip(tmp_path):
-    """NVENC 直出 mp4：喂常量帧 → ffprobe 可读、帧数正确。"""
+@pytest.mark.parametrize("codec,num,den", [
+    ("h264_nvenc", 24, 1), ("hevc_nvenc", 24000, 1001),
+])
+def test_encoder_roundtrip(tmp_path, codec, num, den):
+    """NVENC 直出 mp4：常量帧往返，包含末帧的时长与源帧率一致。"""
+    import json
     import subprocess
+    from fractions import Fraction
 
     from sv.pipeline.gpu_codec import GpuSegmentEncoder, ensure_ctx
 
@@ -149,7 +154,7 @@ def test_encoder_roundtrip(tmp_path):
     from cuda.bindings import runtime as cudart
 
     w, h = 320, 180
-    enc = GpuSegmentEncoder(tmp_path / "seg.mp4", w, h, 24, 1, "h264_nvenc")
+    enc = GpuSegmentEncoder(tmp_path / "seg.mp4", w, h, num, den, codec)
     y = np.full((1, 1, h, w), 128, np.uint8)
     uv = np.full((1, h // 2, w // 2, 2), 128, np.uint8)
     ydev = cudart.cudaMalloc(y.nbytes)[1]
@@ -161,13 +166,18 @@ def test_encoder_roundtrip(tmp_path):
     for _ in range(20):
         enc.encode(int(ydev), int(uvdev))
     enc.close()
+    cudart.cudaFree(ydev)
+    cudart.cudaFree(uvdev)
     ffprobe = str(ffmpeg_bin()).replace("ffmpeg.exe", "ffprobe.exe")
     r = subprocess.run(
         [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_read_frames,width,height", "-of", "csv",
+         "-show_entries", "stream=nb_read_frames,avg_frame_rate,duration", "-of", "json",
          str(tmp_path / "seg.mp4")],
         capture_output=True, text=True, creationflags=WINDOWS_CREATE_FLAGS)
-    assert "20" in (r.stdout.strip().split(",") or [""]), r.stdout
+    stream = json.loads(r.stdout)["streams"][0]
+    assert int(stream["nb_read_frames"]) == 20
+    assert Fraction(stream["avg_frame_rate"]) == Fraction(num, den)
+    assert float(stream["duration"]) == pytest.approx(20 * den / num, abs=1e-6)
     # 内容 sanity：解码首帧应接近常量灰
     r2 = subprocess.run(
         [ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-i",

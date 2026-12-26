@@ -6,12 +6,15 @@
 
 段产出契约与 StreamPipeline 对齐：stage_stats["frames"] 帧数、干净 EOF 短产
 置 decode_eof、进度/预览回调同款节流。帧数据全程显存（D2D 进 ORT IOBinding、
-输出平面指针直喂 NVENC），宿主只见过压缩码流与预览 JPEG。
+输出平面指针直喂 NVENC），仅预览帧下载 CPU 快照。
 """
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +24,7 @@ from .gpu_codec import GpuSegmentDecoder, GpuSegmentEncoder, cut_segment, ensure
 from .probe import MediaInfo
 from .stream import EncodeOpts, PipelineError, RunStats, TaskCanceled
 
+CUT_MARGIN_S = 5.0
 PREVIEW_INTERVAL_S = 5.0
 PROGRESS_INTERVAL_S = 0.5
 
@@ -129,33 +133,17 @@ class GpuInfer:
         self.session.run_with_iobinding(self.bind)
         return self.ov_y_out.data_ptr(), self.ov_uv_out.data_ptr()
 
-    def host_nv12(self) -> np.ndarray:
-        """输出帧一次性 D2H（预览/校验用，非主链路）。"""
-        from cuda.bindings import runtime as cudart
 
-        y = self.ov_y_out.numpy()[0, 0]
-        uv = self.ov_uv_out.numpy()[0]
-        nv = np.zeros((self.h2 * 3 // 2, self.w2), np.uint8)
-        nv[:self.h2] = y
-        nv[self.h2:] = uv.reshape(self.h2 // 2, self.w2)
-        return nv
-
-    def host_src_rgb(self, y_cai, uv_cai) -> np.ndarray:
-        """输入帧一次性 D2H 转 RGB（源预览）。"""
-        from cuda.bindings import runtime as cudart
-
-        yv = y_cai.__cuda_array_interface__
-        uvv = uv_cai.__cuda_array_interface__
-        yb = np.empty(self.h * self.w * self._elem, np.uint8)
-        ub = np.empty(self.h // 2 * self.w * self._elem, np.uint8)
-        cudart.cudaMemcpy(yb.ctypes.data, yv["data"][0], yb.nbytes,
-                          cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost)
-        cudart.cudaMemcpy(ub.ctypes.data, uvv["data"][0], ub.nbytes,
-                          cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost)
-        dt = np.uint16 if self.bit_depth == 10 else np.uint8
-        y = np.frombuffer(yb, dt).reshape(self.h, self.w)
-        uv = np.frombuffer(ub, dt).reshape(self.h // 2, self.w // 2, 2)
-        return np_yuv_to_rgb(y, uv, self.bit_depth)
+def _render_previews(out: tuple[np.ndarray, np.ndarray] | None,
+                     src: tuple[np.ndarray, np.ndarray] | None, bit_depth: int,
+                     path: Path | None, src_path: Path | None) -> None:
+    try:
+        if out is not None and path is not None:
+            _save_jpg(np_nv12_to_rgb(*out), path)
+        if src is not None and src_path is not None:
+            _save_jpg(np_yuv_to_rgb(*src, bit_depth), src_path)
+    except Exception:  # noqa: BLE001 — 预览失败不影响任务
+        pass
 
 
 def _save_jpg(arr: np.ndarray, path: Path) -> None:
@@ -209,104 +197,130 @@ class GpuStreamPipeline:
         self.seg_start, self.seg_total = seg_start, (seg_total or 0)
         self.gi = gpu_infer
         self.stage_stats: dict[str, float] = {}
-        self._cut: Path | None = None
+
+    def _cut_duration(self) -> float | None:
+        # 预留关键帧回退和解码重排余量。临近片尾直接读到底，避免真尾段重跑。
+        if not self.max_frames or self.info.vfr or self.info.fps <= 0:
+            return None
+        duration = self.max_frames / self.info.fps + CUT_MARGIN_S
+        if 0 < self.info.duration_s <= self.seek_s + duration:
+            return None
+        return duration
+
+    def _check_cancel(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise TaskCanceled()
 
     async def run(self) -> RunStats:
-        loop = asyncio.get_running_loop()
-        info, gi, enc = self.info, self.gi, self.enc
+        info, gi = self.info, self.gi
         if (info.width, info.height) != (gi.w, gi.h):
             raise PipelineError(
                 f"gpu_infer 尺寸 {gi.w}x{gi.h} 与源 {info.width}x{info.height} 不符")
-        fps_n, fps_d = _parse_fps(info.fps_str)
         self.stage_stats = {}
         t0 = time.perf_counter()
-        last_prog = 0.0
-        last_prev = 0.0
-        frames = 0
-        decode_eof = False
+        last_prog = last_prev = float("-inf")
+        reported = 0
+        preview_job = None
 
-        self._cut = self.out_path.with_suffix(".cut.mkv")
-        await loop.run_in_executor(None, cut_segment, info.path, self._cut,
-                                   self.seek_s)
-        try:
-            dec = GpuSegmentDecoder(self._cut)
-            encoder = GpuSegmentEncoder(self.out_path, gi.w2, gi.h2, fps_n, fps_d,
-                                        enc.codec, cq=enc.crf)
-            try:
-                for f, yv, uvv, pts in dec.frames(self.seek_s * 1000.0,
-                                                  self.max_frames or 10 ** 9):
-                    if self.cancel_event is not None and self.cancel_event.is_set():
-                        raise TaskCanceled()
-                    t = time.perf_counter()
-                    dec.sync()
-                    y_ptr, uv_ptr = gi.run(yv, uvv)
-                    self.stage_stats["infer"] = \
-                        self.stage_stats.get("infer", 0.0) + time.perf_counter() - t
-                    t = time.perf_counter()
-                    encoder.encode(y_ptr, uv_ptr)
-                    self.stage_stats["write"] = \
-                        self.stage_stats.get("write", 0.0) + time.perf_counter() - t
-                    frames += 1
-                    now = time.perf_counter()
-                    if (self.preview_path is not None
-                            and (frames == 1 or now - last_prev >= PREVIEW_INTERVAL_S)):
-                        last_prev = now
-                        self._previews(yv, uvv)
-                    if (self.progress_cb is not None and self.seg_total
-                            and (now - last_prog >= PROGRESS_INTERVAL_S
-                                 or self._is_last(frames))):
-                        last_prog = now
-                        el = now - t0
-                        fps = frames / el if el > 0 else 0.0
-                        total = self.seg_total
-                        self.progress_cb(self.seg_start + frames, total, fps,
-                                         (total - self.seg_start - frames) / fps
-                                         if fps > 0 else 0.0)
-                requested = self.max_frames or frames
-                if frames < requested:
-                    # 干净 EOF（生成器自然结束而非被 max_frames 截断）
-                    decode_eof = True
-                if self.progress_cb is not None and self.seg_total:
-                    el = time.perf_counter() - t0
-                    fps = frames / el if el > 0 else 0.0
-                    self.progress_cb(self.seg_start + frames, self.seg_total, fps, 0.0)
-            finally:
-                encoder.close()
-                dec.close()
-        finally:
-            # 解码帧对象经引用链延迟释放文件句柄（Windows 锁）：重试删除切段
-            import gc as _gc
+        def on_frame(n: int) -> None:
+            nonlocal last_prog, last_prev, reported, preview_job
+            now = time.perf_counter()
+            if ((self.preview_path or self.src_preview_path)
+                    and now - last_prev >= PREVIEW_INTERVAL_S
+                    and (preview_job is None or preview_job.done())):
+                last_prev = now
+                preview_job = self._submit_preview(pool)
+                self._record("preview", now)
+            # 重试从同一帧开始，已上报的帧不重复累计。
+            if (self.progress_cb and self.seg_total and n > reported
+                    and (now - last_prog >= PROGRESS_INTERVAL_S or n == self.max_frames)):
+                reported, last_prog = n, now
+                fps = n / max(now - t0, 1e-6)
+                self.progress_cb(self.seg_start + n, self.seg_total, fps,
+                                 (self.seg_total - self.seg_start - n) / fps)
 
-            _gc.collect()
-            if self._cut is not None and self._cut.exists():
-                for _ in range(10):
-                    try:
-                        self._cut.unlink()
-                        break
-                    except PermissionError:
-                        time.sleep(0.1)
-                # 删不掉也无妨：段工作目录随任务清理
-            self._cut = None
+        # 线程按需启动。段结束前等最后一对 JPEG 写完，避免覆盖后续段或成片预览。
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sr-preview") as pool:
+            limit = self._cut_duration()
+            frames = await self._attempt(limit, on_frame)
+            if limit is not None and frames < (self.max_frames or 0):
+                # 限时切片的 EOF 不能成为全片 EOF，也不能写进 checkpoint。
+                # 重切时保留原始 PTS，完整重编，避免在截断的 GOP 上拼接。
+                first = frames
+                frames = await self._attempt(None, on_frame)
+                if frames < first:
+                    raise PipelineError(f"完整切段重试帧数异常：{frames} < {first}")
+        self._check_cancel()
         wall = time.perf_counter() - t0
+        fps = frames / wall if wall else 0.0
+        if self.progress_cb and self.seg_total and frames > reported:
+            self.progress_cb(self.seg_start + frames, self.seg_total, fps, 0.0)
         self.stage_stats.update(frames=float(frames), wall=wall,
-                                decode_eof=1.0 if decode_eof else 0.0)
-        return RunStats(frames=frames, elapsed_s=wall,
-                        fps=frames / wall if wall else 0.0, out_path=self.out_path,
+                                decode_eof=float(frames < (self.max_frames or 0)))
+        return RunStats(frames=frames, elapsed_s=wall, fps=fps, out_path=self.out_path,
                         out_bytes=self.out_path.stat().st_size
                         if self.out_path.exists() else 0)
 
-    def _is_last(self, frames: int) -> bool:
-        return self.max_frames is not None and frames >= self.max_frames
+    def _record(self, stage: str, start: float) -> None:
+        self.stage_stats[stage] = self.stage_stats.get(stage, 0.0) + (time.perf_counter() - start)
 
-    def _previews(self, yv, uvv) -> None:
+    async def _attempt(self, limit: float | None, on_frame: Callable[[int], None]) -> int:
+        self._check_cancel()
+        cut = self.out_path.with_suffix(".cut.mkv" if limit is None else ".bounded.cut.mkv")
         try:
-            if self.preview_path is not None:
-                nv = self.gi.host_nv12()
-                rgb = np_nv12_to_rgb(nv[:self.gi.h2],
-                                     nv[self.gi.h2:].reshape(self.gi.h2 // 2,
-                                                             self.gi.w2 // 2, 2))
-                _save_jpg(rgb, self.preview_path)
-            if self.src_preview_path is not None:
-                _save_jpg(self.gi.host_src_rgb(yv, uvv), self.src_preview_path)
+            t = time.perf_counter()
+            await asyncio.to_thread(cut_segment, self.info.path, cut, self.seek_s, limit)
+            self._record("cut", t)
+            self._check_cancel()
+            with closing(GpuSegmentDecoder(cut)) as dec:
+                return self._encode(dec, limit is not None, on_frame)
+        finally:
+            # Windows 上解码帧可能延迟释放文件句柄。
+            import gc
+
+            gc.collect()
+            for _ in range(10):
+                try:
+                    cut.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    time.sleep(0.1)
+
+    def _encode(self, dec: GpuSegmentDecoder, bounded: bool,
+                on_frame: Callable[[int], None]) -> int:
+        gi = self.gi
+        fps_n, fps_d = _parse_fps(self.info.fps_str)
+        encoder = GpuSegmentEncoder(self.out_path, gi.w2, gi.h2, fps_n, fps_d,
+                                    self.enc.codec, cq=self.enc.crf)
+        frames = 0
+        discard = True
+        try:
+            for f, yv, uvv, pts in dec.frames(self.seek_s * 1000.0,
+                                              self.max_frames or 10 ** 9):
+                self._check_cancel()
+                t = time.perf_counter()
+                dec.sync()
+                y_ptr, uv_ptr = gi.run(yv, uvv)
+                self._record("infer", t)
+                t = time.perf_counter()
+                encoder.encode(y_ptr, uv_ptr)
+                self._record("write", t)
+                frames += 1
+                on_frame(frames)
+            self._check_cancel()
+            discard = bounded and frames < (self.max_frames or 0)
+            return frames
+        finally:
+            encoder.close(discard=discard)
+
+    def _submit_preview(self, pool: ThreadPoolExecutor) -> Future[None] | None:
+        try:
+            # ORT 的 CUDA OrtValue.numpy() 产生独立 CPU 快照。后台不持有解码表面、
+            # GPU 指针或会在下一帧覆盖的绑定缓冲区。
+            gi = self.gi
+            out = (gi.ov_y_out.numpy()[0, 0], gi.ov_uv_out.numpy()[0]) if self.preview_path else None
+            src = (gi.ov_y.numpy()[0], gi.ov_uv.numpy()[0]) if self.src_preview_path else None
+            return pool.submit(_render_previews, out, src, gi.bit_depth,
+                               self.preview_path, self.src_preview_path)
         except Exception:  # noqa: BLE001 — 预览失败不影响任务
-            pass
+            return None

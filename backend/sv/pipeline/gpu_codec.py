@@ -49,14 +49,21 @@ def ensure_ctx() -> int:
     return _CTX["handle"]
 
 
-def cut_segment(src: Path, dst: Path, start_s: float) -> None:
+def cut_segment(src: Path, dst: Path, start_s: float,
+                duration_s: float | None = None) -> None:
     """切段级 MKV：输入寻道 + 流拷贝 + 原始时间戳（无重编码，秒级）。"""
     cmd = [
         ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-ss", f"{start_s:.6f}", "-i", str(src),
+        "-ss", f"{start_s:.6f}",
+    ]
+    # -t 是输入选项，避免 -copyts 下将相对时长误用作绝对结束时间。
+    if duration_s is not None:
+        cmd.extend(["-t", f"{duration_s:.6f}"])
+    cmd.extend([
+        "-i", str(src),
         "-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy", "-copyts",
         "-f", "matroska", str(dst),
-    ]
+    ])
     r = subprocess.run(cmd, capture_output=True, text=True,
                        creationflags=WINDOWS_CREATE_FLAGS)
     if r.returncode != 0 or not dst.exists():
@@ -192,13 +199,28 @@ class GpuSegmentEncoder:
             self._es.write(p["data"])
         self._i += 1
 
-    def close(self) -> None:
-        for p in self.enc.EndEncode():
-            self._es.write(p["data"])
-        self._es.close()
-        self.enc = None
-        # remux：ES 按 CFR 重建时间戳 → 干净段 mp4（无 edit list / 负 DTS）
+    def close(self, *, discard: bool = False) -> None:
+        """释放本段 NVENC 和显存。短段重试、取消和空段不封装 MP4。"""
+        try:
+            with self._es:
+                for p in self.enc.EndEncode():
+                    if not discard:
+                        self._es.write(p["data"])
+            if not discard and self._i:
+                self._remux()
+        finally:
+            self.enc = None
+            self._cudart.cudaFree(self.packed)
+            self._es_path.unlink(missing_ok=True)
+
+    def _remux(self) -> None:
+        # 裸流的 -framerate 不能可靠覆盖编码器 VUI。bf=0 保证显示序即解码序，
+        # 按帧号重建 PTS/DTS 和末帧时长。保留原裸流时基，避免 concat 逐段取整到毫秒。
         fps_n, fps_d = self._fps
+        # 仅改码流的计时元数据；改变 NVENC 初始化帧率会改变编码结果。
+        timing = (f"h264_metadata=tick_rate={2 * fps_n}/{fps_d}"
+                  if self._es_fmt == "h264" else
+                  f"hevc_metadata=tick_rate={fps_n}/{fps_d}:num_ticks_poc_diff_one=1")
         cmd = [
             ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-f", self._es_fmt, "-framerate", f"{fps_n}/{fps_d}",
@@ -208,11 +230,13 @@ class GpuSegmentEncoder:
             # 误判为色彩错误）
             "-colorspace", "bt709", "-color_primaries", "bt709",
             "-color_trc", "bt709", "-color_range", "tv",
-            "-c:v", "copy", "-movflags", "+faststart", str(self.out_path),
+            "-c:v", "copy", "-bsf:v",
+            f"{timing},setts=ts=N*{fps_d}:duration={fps_d}:time_base=1/{fps_n}",
+            "-video_track_timescale", "1200000", "-movie_timescale", "1200000",
+            "-movflags", "+faststart", str(self.out_path),
         ]
         r = subprocess.run(cmd, capture_output=True, text=True,
                            creationflags=WINDOWS_CREATE_FLAGS)
-        self._es_path.unlink(missing_ok=True)
         if r.returncode != 0:
             raise RuntimeError(f"段 remux 失败: {(r.stderr or '')[-300:]}")
 
