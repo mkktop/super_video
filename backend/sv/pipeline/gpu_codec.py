@@ -207,38 +207,52 @@ class GpuSegmentEncoder:
                     if not discard:
                         self._es.write(p["data"])
             if not discard and self._i:
-                self._remux()
+                remux_es(self._es_path, self.out_path, self._es_fmt, *self._fps)
         finally:
             self.enc = None
             self._cudart.cudaFree(self.packed)
             self._es_path.unlink(missing_ok=True)
 
-    def _remux(self) -> None:
-        # 裸流的 -framerate 不能可靠覆盖编码器 VUI。bf=0 保证显示序即解码序，
-        # 按帧号重建 PTS/DTS 和末帧时长。保留原裸流时基，避免 concat 逐段取整到毫秒。
-        fps_n, fps_d = self._fps
-        # 仅改码流的计时元数据；改变 NVENC 初始化帧率会改变编码结果。
-        timing = (f"h264_metadata=tick_rate={2 * fps_n}/{fps_d}"
-                  if self._es_fmt == "h264" else
-                  f"hevc_metadata=tick_rate={fps_n}/{fps_d}:num_ticks_poc_diff_one=1")
-        cmd = [
-            ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-f", self._es_fmt, "-framerate", f"{fps_n}/{fps_d}",
-            "-i", str(self._es_path), "-map", "0:v:0",
-            # 色彩标签：NVENC 的 bt709 limited 语义显式落盘——缺标签时播放器
-            # 按 bt601 解码会整体色偏（直链产物 RGB 全域 709 正确、标签丢失曾被
-            # 误判为色彩错误）
-            "-colorspace", "bt709", "-color_primaries", "bt709",
-            "-color_trc", "bt709", "-color_range", "tv",
-            "-c:v", "copy", "-bsf:v",
-            f"{timing},setts=ts=N*{fps_d}:duration={fps_d}:time_base=1/{fps_n}",
-            "-video_track_timescale", "1200000", "-movie_timescale", "1200000",
-            "-movflags", "+faststart", str(self.out_path),
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           creationflags=WINDOWS_CREATE_FLAGS)
-        if r.returncode != 0:
-            raise RuntimeError(f"段 remux 失败: {(r.stderr or '')[-300:]}")
+
+def remux_es(es_path: Path, out_path: Path, es_fmt: str,
+             fps_num: int, fps_den: int) -> None:
+    """裸 H.264/HEVC ES 按帧号重建 CFR 时间戳，纯拷贝封装成段 mp4。
+
+    裸流的 -framerate 不能可靠覆盖编码器 VUI。bf=0 保证显示序即解码序，
+    按帧号重建 PTS/DTS 和末帧时长。段内时基 1/fps（不取整到毫秒），避免
+    concat 逐段取整累积漂移。不依赖 GPU，可用软编裸流做回归。
+    """
+    # 仅改码流的计时元数据；改变 NVENC 初始化帧率会改变编码结果。
+    timing = (f"h264_metadata=tick_rate={2 * fps_num}/{fps_den}"
+              if es_fmt == "h264" else
+              f"hevc_metadata=tick_rate={fps_num}/{fps_den}:num_ticks_poc_diff_one=1")
+    cmd = [
+        ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", es_fmt, "-framerate", f"{fps_num}/{fps_den}",
+        "-i", str(es_path), "-map", "0:v:0",
+        # 色彩标签：NVENC 的 bt709 limited 语义显式落盘——缺标签时播放器
+        # 按 bt601 解码会整体色偏（直链产物 RGB 全域 709 正确、标签丢失曾被
+        # 误判为色彩错误）
+        "-colorspace", "bt709", "-color_primaries", "bt709",
+        "-color_trc", "bt709", "-color_range", "tv",
+        "-c:v", "copy", "-bsf:v",
+        # prescale=1：表达式直接在 time_base=1/fps 里取值。FFmpeg 8.1 的 setts
+        # 默认（prescale=0）按滤镜的输入时间基求值、再把结果换算到 time_base，
+        # 而输入时间基随 ffmpeg 构建而变：安装包 n8.1.3-20261010 实测输入时基是
+        # 1/1200000，每帧 PTS 舍入成 0，封装器逐帧 +1 tick 硬撑——20 帧 0.833s
+        # 被压成 0.042s，ffmpeg 仍返回 0。prescale 自 8.1 首版即有。
+        f"{timing},setts=ts=N*{fps_den}:duration={fps_den}:time_base=1/{fps_num}"
+        ":prescale=1",
+        "-video_track_timescale", "1200000", "-movie_timescale", "1200000",
+        "-movflags", "+faststart",
+        # 时间戳一旦非单调（即上面的病态）就整段失败，不落盘坏时间轴的段
+        "-xerror",
+        str(out_path),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       creationflags=WINDOWS_CREATE_FLAGS)
+    if r.returncode != 0:
+        raise RuntimeError(f"段 remux 失败: {(r.stderr or '')[-300:]}")
 
 
 def probe_bit_depth(info: MediaInfo) -> int:
