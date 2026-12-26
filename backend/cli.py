@@ -255,6 +255,40 @@ def cmd_ort_check(args):
     return 0 if result["ok"] else 1
 
 
+def gpu_chain_bundle_status(nvc_dir: Path | None, cud_dir: Path | None) -> dict[str, bool]:
+    """GPU 直连链运行库的原生模块是否在包目录里——只看文件，不 import。
+
+    PyNvVideoCodec 导入即检测驱动/NVENC，没有显卡的机器（CI）必败，所以不能靠 import
+    验证；也不能只看 find_spec：v0.8.7 的 CI 构建里 PyNvVideoCodec 的目录、DLL、
+    VersionCheck 齐全，按路径加载的主模块 pyd 却漏收，find_spec 照样为 True，运行时才
+    Module not found → 直连链静默回落标准链。模块名钉死到 requirements-gpu-chain.txt
+    的版本（PyNvVideoCodec 2.2.3 按驱动分支二选一加载 _121/_130），升级该包时同步这里。
+    """
+
+    def has(d: Path | None, pattern: str) -> bool:
+        return d is not None and any(d.glob(pattern))
+
+    return {
+        "PyNvVideoCodec": all(has(nvc_dir, f"{m}*.pyd") for m in
+                              ("PyNvVideoCodec_121", "PyNvVideoCodec_130", "VersionCheck")),
+        "cuda.bindings": all(has(cud_dir, f"{m}*.pyd") for m in ("runtime", "driver")),
+    }
+
+
+def _gpu_chain_dirs() -> tuple[Path | None, Path | None]:
+    """开发态取 site-packages 里的包目录，打包态取 _internal 下的同名目录。"""
+    import importlib.util as ilu
+
+    def pkg_dir(name: str) -> Path | None:
+        try:
+            spec = ilu.find_spec(name)
+        except Exception:  # noqa: BLE001 — 父包（cuda 命名空间）异常同样按缺失处理
+            return None
+        return Path(spec.origin).parent if spec is not None and spec.origin else None
+
+    return pkg_dir("PyNvVideoCodec"), pkg_dir("cuda.bindings")
+
+
 def cmd_selftest(args):
     """打包自检：验证惰性 import 的运行库都随包（CI 构建环境漂移防线）。
 
@@ -262,7 +296,6 @@ def cmd_selftest(args):
     exe 运行期才炸（v0.1.18 组件安装 No module named 'py7zr' 事故）。release
     workflow 打包后跑本命令，缺库立即红。
     """
-    import importlib.util as _ilu
     import json as _json
 
     mods = ["py7zr", "onnx", "onnxconverter_common", "numpy", "psutil", "cv2"]
@@ -272,15 +305,9 @@ def cmd_selftest(args):
             __import__(m)
         except Exception as e:  # noqa: BLE001 — 任何导入失败都要上报
             bad.append(f"{m}: {type(e).__name__}: {e}")
-    # GPU 直连链运行库只查「是否随包」，不 import：PyNvVideoCodec 导入即检测驱动/
-    # NVENC，CI 无 GPU 必败。缺了不打坏包（直连链自动回落标准链），但功能静默失效，
-    # 所以单独上报 gpu_chain 字段，由 release 工作流把关；开发 .venv 没装属正常
-    gpu_chain = {}
-    for m in ("PyNvVideoCodec", "cuda.bindings"):
-        try:
-            gpu_chain[m] = _ilu.find_spec(m) is not None
-        except Exception:  # noqa: BLE001 — 父包（cuda 命名空间）异常同样按缺失处理
-            gpu_chain[m] = False
+    # GPU 直连链运行库单独上报 gpu_chain 字段，由 release 工作流把关：缺了不打坏包
+    # （直连链自动回落标准链），但功能静默失效；开发 .venv 没装属正常
+    gpu_chain = gpu_chain_bundle_status(*_gpu_chain_dirs())
     print(_json.dumps({"ok": not bad, "missing": bad, "gpu_chain": gpu_chain},
                       ensure_ascii=False))
     return 0 if not bad else 1

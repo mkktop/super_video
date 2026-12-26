@@ -27,6 +27,19 @@ _hiddenimports = [
     "cv2",  # 图片去水印的 CPU 局部修补，使用 PyInstaller 的 OpenCV hook 收集 DLL
 ]
 
+
+def _ext_modules(pkg: str) -> list[str]:
+    """包目录下一层的扩展模块名——按文件名得出，不 import 包。"""
+    try:
+        spec = find_spec(pkg)
+    except ImportError:
+        return []
+    if spec is None or not spec.origin:
+        return []
+    d = Path(spec.origin).parent
+    return [f"{pkg}.{f.name.split('.')[0]}" for f in sorted(d.glob("*.pyd"))]
+
+
 # GPU 直连链运行库（PyNvVideoCodec / cuda-bindings）随基础安装包分发。只在构建环境
 # 装了 requirements-gpu-chain.txt 时收集——release.yml 打包前安装；开发 .venv 没装
 # 照常出包。静态分析收不全，必须整包收：
@@ -34,6 +47,12 @@ _hiddenimports = [
 #   - cuda 是无 __init__ 的命名空间包；其 __init__ 里的 delvewheel 补丁按
 #     <包目录>/../../cuda_bindings.libs 找带哈希名的 msvcp140——该目录在
 #     site-packages 根下、不属于任何包，得显式带进 _internal 根
+#   - 扩展模块另行按文件名登记（_ext_modules）：PyNvVideoCodec 的主模块由 __init__
+#     按路径加载，静态分析看不见，全靠 collect_all 登记进 hiddenimports；而 collect_all
+#     要先 import 包，没有显卡/NVENC 的构建机（CI）import 即抛 RuntimeError、
+#     collect_submodules 返回空，主模块 pyd 就漏收。有卡的机器看不出来：包目录、DLL、
+#     VersionCheck 都在、find_spec 也为 True，运行时才 Module not found → 直连链静默
+#     回落标准链（v0.8.7 事故）
 for _pkg in ("PyNvVideoCodec", "cuda.bindings", "cuda.pathfinder"):
     try:
         if find_spec(_pkg) is None:
@@ -46,6 +65,7 @@ for _pkg in ("PyNvVideoCodec", "cuda.bindings", "cuda.pathfinder"):
     _datas += _d
     _binaries += _b
     _hiddenimports += _h
+    _hiddenimports += [m for m in _ext_modules(_pkg) if m not in _hiddenimports]
 _libs = Path(sysconfig.get_paths()["purelib"]) / "cuda_bindings.libs"
 if _libs.is_dir():
     _binaries += [(str(f), "cuda_bindings.libs") for f in sorted(_libs.glob("*.dll"))]

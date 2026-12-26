@@ -60,6 +60,17 @@ python -m venv .venv-cuda          # Python 3.14
   dist\sidecar\sidecar.exe selftest    # 期望 "ok": true 且 gpu_chain 两项都是 true
   ```
 
+- **打包结果不能取决于构建机有没有显卡（v0.8.7 事故）**：PyNvVideoCodec 的主模块由
+  `__init__` 按文件路径加载，静态分析看不见；`collect_all` 要先 import 包才能把扩展模块
+  登记进 hiddenimports，而 CI 没有显卡驱动，import 即抛 `RuntimeError`、
+  `collect_submodules` 返回空，两个主模块 pyd 就漏收了。有卡的机器上看不出来：目录、DLL、
+  `VersionCheck` 齐全，`find_spec` 也为 True，运行时才 Module not found → 直连链静默回落
+  标准链。现在 `sidecar.spec` 另按文件名登记扩展模块（`_ext_modules`），`selftest` 的
+  `gpu_chain` 按文件检查原生模块而不只看 `find_spec`（v0.8.7 形态的包判 false）。改动
+  收集逻辑后想在本机复现 CI 条件：在 `PYTHONPATH` 指向的目录放一个 `sitecustomize.py`，
+  用 meta path finder 让 `find_spec("PyNvVideoCodec")` 照常返回真实路径、`import` 抛
+  `RuntimeError`，再打一次包，产物文件清单应与有卡时逐项一致。
+
 - 真机跑 GPU 用例不必另下组件：借用本机已装组件的运行库（数据目录下
   `trt-runtime\python` 与 `trt-runtime\dlls`，下称 `%DATA_ROOT%`）：
 
