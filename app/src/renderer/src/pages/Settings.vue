@@ -36,6 +36,7 @@ const proxyAddr = ref('')
 const savingProxy = ref(false)
 const perfSampling = ref(true)
 const parallelStreams = ref(false)
+const gpuDirectChain = ref(false) // GPU 直连链：默认关，设置页显式开启
 const notifyTask = ref(true) // 任务完成/失败系统通知
 const closeToTray = ref(false) // 关闭按钮=最小化到托盘
 const queueDoneAction = ref<'none' | 'notify' | 'shutdown' | 'sleep'>('none') // 队列全部完成后
@@ -159,6 +160,7 @@ onMounted(async () => {
     auto_update_check?: boolean
     output_dir?: string
     parallel_streams?: boolean
+    gpu_direct_chain?: boolean
     notify_task_done?: boolean
     close_to_tray?: boolean
     sr_profiling?: boolean
@@ -174,6 +176,7 @@ onMounted(async () => {
   engine.value = s.engine ?? 'auto'
   precision.value = s.precision ?? 'fp16'
   parallelStreams.value = s.parallel_streams === true
+  gpuDirectChain.value = s.gpu_direct_chain === true
   perfSampling.value = s.perf_sampling !== false
   applySchedule(s)
   applyOutput(s)
@@ -272,6 +275,16 @@ async function saveParallel(v: boolean) {
     parallelStreams.value = !v
   } else {
     message.success(v ? '已开启，从下一个任务起生效' : '已关闭')
+  }
+}
+
+async function saveGpuDirectChain(v: boolean) {
+  const r = await api.saveSettings({ gpu_direct_chain: v })
+  if (!r.ok) {
+    message.error(`保存失败: ${(await r.json()).detail ?? r.status}`)
+    gpuDirectChain.value = !v
+  } else {
+    message.success(v ? '已开启，从下一个任务起生效（需推理引擎为 TensorRT）' : '已关闭')
   }
 }
 
@@ -521,6 +534,13 @@ const proxyDirty = computed(() => settingsLoaded.value && (
                   <small>两个进程分段同时处理，提升 GPU 利用率；配合硬件编码器效果最佳。显存占用约增加一倍，低显存设备建议关闭。开启后从下一个任务起生效</small>
                 </span>
                 <NSwitch v-model:value="parallelStreams" size="small" @update:value="saveParallel" />
+              </div>
+              <div class="row switch-row bordered-top">
+                <span class="row-text">
+                  GPU 直连链
+                  <small>解码、推理、编码全程在显存内完成，处理速度更快。需 NVIDIA 显卡、推理引擎设为 TensorRT 并安装下方加速组件，且任务为 10bit 源 + H.264/HEVC 的 NVENC 编码；条件不满足时自动使用标准处理，原因见任务日志。注意：不用 B 帧，同画质下成片体积会明显更大（实测可达标准处理的 2 倍以上）。开启后从下一个任务起生效</small>
+                </span>
+                <NSwitch v-model:value="gpuDirectChain" size="small" @update:value="saveGpuDirectChain" />
               </div>
               <div class="save-row">
                 <span v-if="engineDirty" class="dirty"><i class="dirty-dot" aria-hidden="true"></i>有未保存的修改</span>

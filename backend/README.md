@@ -31,11 +31,55 @@ python -m venv .venv-cuda          # Python 3.14
 ```
 
 - `nvidia-cuda-nvrtc/runtime-cu12` 是 torch 的传递依赖，自动带入；
-- GPU 直连链额外依赖 PyNvVideoCodec/cuda-bindings（**本机快照未装**，bench 用的
-  5070 Ti 机器上有）：`pip install PyNvVideoCodec==2.2.3 cuda-bindings`，装完
-  10bit+NVENC 任务自动走直连链；
+- GPU 直连链额外依赖 PyNvVideoCodec/cuda-bindings：`pip install -r backend\requirements-gpu-chain.txt`
+  （版本已钉死）。装进 `.venv-cuda` 并在设置页打开「GPU 直连链」开关后，10bit+NVENC
+  任务才走直连链——默认关闭。安装包打包与本机验证见下文「GPU 直连链」一节；
 - 用途：engine=trt/cuda 真机会话探测、GPU-gated 测试（`.venv-cuda -m pytest`）、
   torch 引擎（RIFE/M3 扩散候选）；无此环境时产品自动回退 DML，全功能可用（除 TRT）。
+
+### GPU 直连链（打包与本机验证）
+
+- **默认关闭**：设置页「处理引擎 → GPU 直连链」（`gpu_direct_chain`）。安装版生效前提：
+  装了 TensorRT 加速组件 + 推理引擎设为 TensorRT（GPU 版 onnxruntime 与 CUDA 运行库在
+  组件里），且任务是 10bit 源 + H.264/HEVC NVENC 输出；不满足时自动走标准链并写任务日志。
+  旧键 `gpu_zero_copy` 已作废（`settings._REMOVED_KEYS`）——它当年默认 True 且被 `save()`
+  整体回写固化进老用户的 settings.json，不换键就做不到「默认关」。
+- **随包依赖**：`requirements-gpu-chain.txt` 由 `release.yml` 的依赖步一并安装，
+  `sidecar.spec` 用 `collect_all` 收 `PyNvVideoCodec` / `cuda.bindings` / `cuda.pathfinder`
+  外加 `cuda_bindings.libs\*.dll`（delvewheel 的 msvcp140 补丁）。**不要**把它们写进
+  `requirements.txt`——GPU 门控测试按「能否 import」决定跳不跳过，进了 CI 测试环境会从
+  跳过变失败。`sidecar.exe selftest` 的输出带 `gpu_chain` 字段，`release.yml` 断言两项
+  都随包。
+- 本地验证打包（一次性环境，验证完删掉，别动 `.venv`）：
+
+  ```bash
+  cd D:\work\super_video
+  python -m venv .venv-sidecar
+  .venv-sidecar\Scripts\python -m pip install -r backend\requirements.txt -r backend\requirements-gpu-chain.txt pyinstaller
+  cd backend && ..\.venv-sidecar\Scripts\pyinstaller.exe sidecar.spec --noconfirm
+  dist\sidecar\sidecar.exe selftest    # 期望 "ok": true 且 gpu_chain 两项都是 true
+  ```
+
+- 真机跑 GPU 用例不必另下组件：借用本机已装组件的运行库（数据目录下
+  `trt-runtime\python` 与 `trt-runtime\dlls`，下称 `%DATA_ROOT%`）：
+
+  ```bash
+  cd backend
+  PATH="/d/%DATA_ROOT%/trt-runtime/dlls:$PATH" PYTHONPATH="%DATA_ROOT%/trt-runtime/python" \
+    ../.venv-sidecar/Scripts/python.exe -m pytest tests/test_gpu_codec.py tests/test_stream_gpu.py tests/test_gpu_worker_prof.py -q
+  ```
+
+- **段封装时间戳坑（v0.8.7 修复）**：`remux_es()` 用 `setts` 按帧号重建 PTS。FFmpeg 8.1 的
+  `setts` 默认（`prescale=0`）是"表达式按滤镜**输入**时间基求值，结果再换算到
+  `time_base=`"，而输入时间基随 ffmpeg 构建而变。安装包里的 ffmpeg（实测 n8.1.3-20261010
+  与 n8.1.4-20261225）输入时基是 1/1200000：`ts=N*d` 被当成 1/1200000 秒再换算，每帧 PTS
+  舍入成 0，封装器逐帧 +1 tick 硬撑——20 帧 0.833s 被压成 0.042s，**ffmpeg 仍返回 0**。
+  旧写法只在较旧的 8.1 构建（作者开发机）上碰巧正确，所以真机测试全绿、装到用户机器上
+  却是快放成片。现在用
+  `prescale=1`（表达式直接在 `time_base=1/fps` 里取值，与输入时基无关；8.1 首版即有）
+  并加 `-xerror`（时间戳非单调即整段失败）。`tests/test_gpu_remux.py` 不依赖 GPU、用软编
+  裸流钉住「第 i 帧 pts == i·d·1200000/n」，CI 用与安装包相同的 ffmpeg 跑它——涉及时间戳
+  的滤镜链改动，务必保留这条不依赖 GPU 的回归。
 
 ## CLI 用法
 

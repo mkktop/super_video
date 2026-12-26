@@ -83,6 +83,36 @@ def test_component_finder_only_takes_onnxruntime(tmp_path):
     assert str(tmp_path) in spec.origin
 
 
+def test_prepare_for_gpu_chain_dev_mode(tmp_path, monkeypatch):
+    # dev 模式（.venv-cuda 解释器）原生具备 GPU 版 onnxruntime，不看引擎设置与组件
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(trt, "COMPONENT_DIR", tmp_path / "none")
+    assert trt.prepare_for_gpu_chain("auto") == (True, "")
+
+
+def test_prepare_for_gpu_chain_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(trt, "_activated", False)
+    # activate_component 会改 meta_path / PATH：快照后由 monkeypatch 还原
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setenv("PATH", __import__("os").environ["PATH"])
+    # 引擎未设 TensorRT：先拒，不碰组件
+    assert trt.prepare_for_gpu_chain("auto") == (False, "安装版需将推理引擎设为 TensorRT")
+    # 引擎是 TensorRT 但组件未安装
+    monkeypatch.setattr(trt, "COMPONENT_DIR", tmp_path / "none")
+    ok, reason = trt.prepare_for_gpu_chain("trt")
+    assert ok is False and "加速组件" in reason
+    # 组件在，但 onnxruntime 已被加载（激活过晚）
+    _make_component(tmp_path / "trt-runtime")
+    monkeypatch.setattr(trt, "COMPONENT_DIR", tmp_path / "trt-runtime")
+    monkeypatch.setitem(sys.modules, "onnxruntime", object())
+    ok, reason = trt.prepare_for_gpu_chain("trt")
+    assert ok is False and "激活失败" in reason
+    # 条件齐备：激活组件供直连链使用
+    monkeypatch.delitem(sys.modules, "onnxruntime")
+    assert trt.prepare_for_gpu_chain("trt") == (True, "")
+
+
 # ---- trt_component（状态/守卫） ----
 
 def test_detect_gpu_arch_format():

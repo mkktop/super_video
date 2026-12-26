@@ -40,8 +40,8 @@ def gpu_chain_gate(*, setting: bool, spec_engine: str, interp, out_kind: str,
                    io: dict | None) -> tuple[bool, str]:
     """纯逻辑判定（可 CPU 单测）。worker 调用；导入可用性由 GpuInfer 构造兜底。"""
     io = io or {}
-    if setting is False:
-        return False, "设置已关闭 gpu_zero_copy"
+    if not setting:
+        return False, "设置未开启 GPU 直连链（gpu_direct_chain）"
     if spec_engine != "onnx":
         return False, f"引擎 {spec_engine} 非直连对象"
     if interp is not None:
@@ -79,6 +79,9 @@ class GpuInfer:
 
     def __init__(self, weight: Path, h: int, w: int, bit_depth: int, scale: int = 2):
         import onnxruntime as ort
+        # 包缺失、驱动/NVENC 不支持都在 import 这一步暴露（__init__ 里查驱动版本），
+        # 由 worker 的 try/except 接住回落标准链；不留到首个分段才让任务失败
+        import PyNvVideoCodec  # noqa: F401
 
         from ..engines.gpu_graph import ensure_wrapped
         from ..engines.nvidia_dlls import register_nvidia_dlls
@@ -185,8 +188,8 @@ class GpuStreamPipeline:
             raise PipelineError("GPU 直连管线不支持字幕烧录/水印")
         if gpu_infer is None:
             raise PipelineError("gpu_infer 未提供")
-        if enc.codec not in ("h264_nvenc", "hevc_nvenc", "av1_nvenc"):
-            raise PipelineError(f"GPU 直连管线仅支持 NVENC 编码族，收到 {enc.codec}")
+        if enc.codec not in _GPU_CODECS:
+            raise PipelineError(f"GPU 直连管线仅支持 h264/hevc_nvenc 编码，收到 {enc.codec}")
         self.info, self.out_path, self.enc = info, Path(out_path), enc
         self.progress_cb = progress_cb
         self.cancel_event = cancel_event

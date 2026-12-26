@@ -91,3 +91,23 @@ def activate_component() -> bool:
     sys.meta_path.insert(0, _ComponentFinder(comp / "python"))
     _activated = True
     return True
+
+
+def prepare_for_gpu_chain(eng_setting: str | None) -> tuple[bool, str]:
+    """GPU 直连链的运行时前提；不满足返回 (False, 原因)，worker 据此回落标准链。
+
+    直连链要用 GPU 版 onnxruntime + CUDA 运行库，打包版里这两样只在 TRT 组件
+    中，且组件必须在本进程首次 import onnxruntime 之前激活——标准引擎走
+    activate_component() 的时机（_load_onnx_engine）对直连链来说太晚：直连链
+    跳过标准引擎加载，会拿到自带的 DML 版。dev 模式（.venv-cuda 解释器）原生
+    具备，直接放行。
+    """
+    if not getattr(sys, "frozen", False):
+        return True, ""
+    if eng_setting != "trt":
+        return False, "安装版需将推理引擎设为 TensorRT"
+    if find_component() is None:
+        return False, "需要 TensorRT 加速组件（GPU 版 onnxruntime 与 CUDA 运行库）"
+    if not activate_component():
+        return False, "TensorRT 加速组件激活失败"
+    return True, ""

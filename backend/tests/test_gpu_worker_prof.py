@@ -85,6 +85,7 @@ def test_gpu_chain_with_sr_profiling(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_mod, "load", lambda: {
         "engine": "auto", "precision": "fp32", "parallel_streams": False,
         "sr_profiling": True,
+        "gpu_direct_chain": True,  # 默认关：显式开启才走 GPU 路径
     })
     monkeypatch.setattr(worker_common, "SR_LOG_DIR", log_dir)
     monkeypatch.setattr(stream_gpu, "GpuInfer", _FakeGpuInfer)

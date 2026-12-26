@@ -28,8 +28,10 @@ def test_all_conditions_met():
 
 
 def test_setting_off():
-    ok, reason = _ok(setting=False)
-    assert not ok and "gpu_zero_copy" in reason
+    # 默认关：False 与缺键（None）都视为未开启
+    for off in (False, None):
+        ok, reason = _ok(setting=off)
+        assert not ok and "gpu_direct_chain" in reason
 
 
 def test_engine_not_onnx():

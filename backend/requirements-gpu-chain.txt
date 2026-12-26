@@ -1,0 +1,12 @@
+# GPU 直连链（NVDEC→显存推理→NVENC）运行库：只给安装包打包用，不进 requirements.txt。
+#
+# 原因：GPU 门控测试（test_gpu_codec / test_stream_gpu）以「能否 import 这两个包」决定
+# 是否跳过——装进 CI 或主 .venv 会让它们从跳过变成失败。release.yml 在 PyInstaller
+# 之前安装本文件；本地复现安装包同理。sidecar.spec 检测到这两个包才收集。
+#
+# cuda-bindings 走 12.x 线：与 TensorRT 组件里的 CUDA 12 运行库同大版本（cudart 由
+# pathfinder 回退系统搜索，从组件 dlls/ 取）。版本逐一钉死，升级前先在本机按
+# backend/README 的「直连链打包验证」跑一遍 GPU 用例。
+PyNvVideoCodec==2.2.3
+cuda-bindings==12.9.11
+cuda-pathfinder==1.10.2

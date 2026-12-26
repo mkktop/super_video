@@ -418,11 +418,13 @@ def _main_once(task_id: str, shard: int | None = None, nshards: int = 1) -> int:
 
     # ---- GPU 直连链判定（NVDEC→显存推理→NVENC，帧数据全程驻留 GPU）----
     # 命中则跳过标准引擎加载（省一次 TRT 反序列化），段管线换 GpuStreamPipeline；
-    # GpuInfer 构造失败（依赖缺失/图手术异常）自动回落标准链，任务不硬失败
+    # GpuInfer 构造失败（依赖缺失/驱动不支持/图手术异常）自动回落标准链，任务不硬失败
     from ..pipeline.stream_gpu import gpu_chain_gate
+    from ..engines.trt_runtime import prepare_for_gpu_chain
 
+    cfg = settings.load()
     _ok_kw = dict(
-        setting=settings.load().get("gpu_zero_copy", True),
+        setting=cfg.get("gpu_direct_chain", False),
         spec_engine=spec.engine, interp=interp, out_kind=out_kind,
         codec=params.get("codec", "h264"), decode_vf=decode_vf,
         burn_subtitle=params.get("_burn_subtitle"),
@@ -431,6 +433,9 @@ def _main_once(task_id: str, shard: int | None = None, nshards: int = 1) -> int:
         src_codec=info.video_codec, bit_depth=info.bit_depth,
         width=info.width, height=info.height, io=spec.io)
     gpu_ok, gpu_reason = gpu_chain_gate(**_ok_kw)
+    if gpu_ok:
+        # 打包版：直连链要用组件里的 GPU 版 onnxruntime，必须在首次 import 前激活
+        gpu_ok, gpu_reason = prepare_for_gpu_chain(cfg.get("engine"))
     gpu_factory = None
     engine = None
     # 两条路径各自填（GPU 链 engine=None，下方剖析头不可直接引用 engine）

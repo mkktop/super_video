@@ -262,6 +262,7 @@ def cmd_selftest(args):
     exe 运行期才炸（v0.1.18 组件安装 No module named 'py7zr' 事故）。release
     workflow 打包后跑本命令，缺库立即红。
     """
+    import importlib.util as _ilu
     import json as _json
 
     mods = ["py7zr", "onnx", "onnxconverter_common", "numpy", "psutil", "cv2"]
@@ -271,7 +272,17 @@ def cmd_selftest(args):
             __import__(m)
         except Exception as e:  # noqa: BLE001 — 任何导入失败都要上报
             bad.append(f"{m}: {type(e).__name__}: {e}")
-    print(_json.dumps({"ok": not bad, "missing": bad}, ensure_ascii=False))
+    # GPU 直连链运行库只查「是否随包」，不 import：PyNvVideoCodec 导入即检测驱动/
+    # NVENC，CI 无 GPU 必败。缺了不打坏包（直连链自动回落标准链），但功能静默失效，
+    # 所以单独上报 gpu_chain 字段，由 release 工作流把关；开发 .venv 没装属正常
+    gpu_chain = {}
+    for m in ("PyNvVideoCodec", "cuda.bindings"):
+        try:
+            gpu_chain[m] = _ilu.find_spec(m) is not None
+        except Exception:  # noqa: BLE001 — 父包（cuda 命名空间）异常同样按缺失处理
+            gpu_chain[m] = False
+    print(_json.dumps({"ok": not bad, "missing": bad, "gpu_chain": gpu_chain},
+                      ensure_ascii=False))
     return 0 if not bad else 1
 
 

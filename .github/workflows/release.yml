@@ -44,7 +44,9 @@ jobs:
           }
 
       - name: 后端依赖
-        run: pip install -r backend/requirements.txt pyinstaller
+        # requirements-gpu-chain.txt：GPU 直连链运行库，只随安装包分发（不进 CI 测试环境，
+        # 否则 GPU 门控测试会从跳过变成失败）
+        run: pip install -r backend/requirements.txt -r backend/requirements-gpu-chain.txt pyinstaller
 
       - name: 下载 ffmpeg/ffprobe 到 bin/（打进安装包）
         # n8.1 分支内滚动（BtbN 只保留最近 autobuild，硬 pin 具体 tag 会 404）；
@@ -68,6 +70,19 @@ jobs:
       - name: sidecar 自检（缺库立即红，防 requirements 漂移打进坏包）
         working-directory: backend
         run: dist/sidecar/sidecar.exe selftest
+
+      - name: GPU 直连链运行库随包检查
+        # 两个包靠 sidecar.spec 的 collect_all 收进包：漏收不报错，只会让直连链静默
+        # 回落标准链（PyNvVideoCodec 按路径加载 pyd、cuda 是命名空间包，静态分析收不全）
+        shell: pwsh
+        working-directory: backend
+        run: |
+          $j = (dist/sidecar/sidecar.exe selftest | Select-Object -Last 1) | ConvertFrom-Json
+          if (-not $j.gpu_chain.PyNvVideoCodec -or -not $j.gpu_chain.'cuda.bindings') {
+            Write-Host "::error::GPU 直连链运行库未随包：$($j.gpu_chain | ConvertTo-Json -Compress)"
+            exit 1
+          }
+          Write-Host "GPU 直连链运行库已随包：$($j.gpu_chain | ConvertTo-Json -Compress)"
 
       - name: 前端构建（类型检查 + 打包）
         working-directory: app

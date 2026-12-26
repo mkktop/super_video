@@ -206,6 +206,10 @@ def test_rejects_unsupported_features(tmp_path):
     enc = EncodeOpts(codec="libx264")
     with pytest.raises(PipelineError):
         GpuStreamPipeline(info, tmp_path / "o.mp4", None, enc, gpu_infer=_Gi())
+    # av1_nvenc 在门控即被拒（NVENC_CODECS 无此映射）：防御性检查与门控用同一张表
+    with pytest.raises(PipelineError):
+        GpuStreamPipeline(info, tmp_path / "o.mp4", None,
+                          EncodeOpts(codec="av1_nvenc"), gpu_infer=_Gi())
     with pytest.raises(PipelineError):
         GpuStreamPipeline(info, tmp_path / "o.mp4", None,
                           EncodeOpts(codec="h264_nvenc"))
