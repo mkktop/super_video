@@ -459,7 +459,11 @@ def _main_once(task_id: str, shard: int | None = None, nshards: int = 1) -> int:
                   "line": "GPU 直连链已启用：NVDEC 解码→显存推理→NVENC 编码，帧数据全程驻留 GPU"})
         except Exception as e:  # noqa: BLE001 — 依赖缺失/图手术失败：回落标准链
             gpu_ok = False
-            emit({"type": "log", "line": f"GPU 直连链不可用，使用标准管线（{_unmask(e)[:200]}）"})
+            # _unmask 只解 ORT 的 GBK bytes 消息，普通异常返回 None——这里曾对 None
+            # 切片，回落自己崩掉，任务以「worker 异常退出」收场（v0.8.7 官方包实测）
+            detail = _unmask(e) or f"{type(e).__name__}: {e}"
+            emit({"type": "log",
+                  "line": f"GPU 直连链不可用，使用标准管线（{detail[:200]}）"})
     if not gpu_ok:
         if gpu_reason:
             emit({"type": "log", "line": f"GPU 直连链未启用：{gpu_reason}"})

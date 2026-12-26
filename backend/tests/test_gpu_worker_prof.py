@@ -100,3 +100,82 @@ def test_gpu_chain_with_sr_profiling(tmp_path, monkeypatch):
         import shutil
 
         shutil.rmtree(TEMP_DIR / "segmented" / task["id"], ignore_errors=True)
+
+
+class _BrokenGpuInfer:
+    """构造即抛普通异常（str 参数）——依赖缺失/驱动不支持的真实形态。
+
+    _unmask() 只解 ORT 的 GBK bytes 消息，对这类异常返回 None。"""
+
+    def __init__(self, *a, **k):
+        raise ImportError("Module not found: "
+                          r"C:\app\resources\sidecar\_internal\PyNvVideoCodec"
+                          r"\PyNvVideoCodec_130.cp314-win_amd64.pyd")
+
+
+class _FakeEngine:
+    provider_used = ["FakeStandardProvider"]
+    u8_wrapped = False
+
+
+class _FakeStandardSegPipeline:
+    """替身标准链分段管线：只负责产出最终文件与统计。
+
+    标准链不像 GPU 段管线那样传 max_frames（整片处理），帧数取源的总帧数。"""
+
+    def __init__(self, info, out_path, engine, enc, **kw):
+        self._inner = _FakeGpuSegPipeline(info, out_path, None, enc,
+                                          max_frames=info.total_frames, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def run(self) -> RunStats:
+        return await self._inner.run()
+
+
+def test_gpu_chain_construction_failure_falls_back_to_standard(tmp_path, monkeypatch,
+                                                               capsys):
+    """GpuInfer 构造失败 → 日志写明原因并回落标准链，任务成功。
+
+    回归（v0.8.7 官方包实测）：回落日志那行对 _unmask() 的 None 切片 → TypeError
+    裸奔，worker 以 rc=1 退出，任务显示「worker 异常退出」而不是回落。"""
+    import json
+
+    from sv.server import db
+    from sv.server import settings as settings_mod
+    from sv.server import worker as worker_mod
+    from sv.pipeline import stream_gpu
+
+    _make_src()
+    db.init_db()
+    out = tmp_path / "out.mp4"
+    task = db.new_task(str(_SRC), str(out), MODEL,
+                       params={"scale": 2, "codec": "hevc_nvenc"})
+    loaded: list[int] = []
+
+    def _fake_load(*a, **k):
+        loaded.append(1)
+        return _FakeEngine(), "fp32"
+
+    monkeypatch.setattr(settings_mod, "load", lambda: {
+        "engine": "auto", "precision": "fp32", "parallel_streams": False,
+        "sr_profiling": False,
+        "gpu_direct_chain": True,  # 默认关：显式开启才走 GPU 路径
+    })
+    monkeypatch.setattr(worker_mod, "_load_onnx_engine", _fake_load)
+    monkeypatch.setattr(worker_mod, "SegmentedPipeline", _FakeStandardSegPipeline)
+    monkeypatch.setattr(stream_gpu, "GpuInfer", _BrokenGpuInfer)
+    try:
+        assert worker_mod.main(task["id"]) == 0  # 修复前：TypeError 裸奔，rc=1
+        logs = [json.loads(ln)["line"] for ln in capsys.readouterr().out.splitlines()
+                if ln.startswith('{"type": "log"')]
+        assert any("GPU 直连链不可用，使用标准管线" in ln
+                   and "ImportError: Module not found" in ln for ln in logs), logs
+        assert loaded, "未回落标准引擎"
+        assert out.exists(), "回落标准链后未产出最终文件"
+    finally:
+        db.delete_task(task["id"])
+        import shutil
+
+        shutil.rmtree(TEMP_DIR / "segmented" / task["id"], ignore_errors=True)
